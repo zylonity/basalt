@@ -1,9 +1,11 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
-Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
-on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
-(Arm64, sm_121), with what does not fit in VRAM
-(the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basaltllm.com](https://basaltllm.com).
+This Ampere fork targets **Qwen4-35B-A3B** and **Qwen3.8-Flash-Next** through the `qwen4exp` architecture on a single
+**RTX 3090 (sm_86)** with a Xeon W-2295 on Linux. Experts that do not fit in VRAM live in system RAM. The server speaks
+the OpenAI and Anthropic APIs. Blackwell kernels are replaced or bypassed; this build accepts only compute capability 8.6.
+
+Build with `-DCMAKE_CUDA_ARCHITECTURES=86 -DBASALT_MODELS=qwen4exp`. GPU parity, quality and performance checks require
+the card; a successful build and CPU tests do not establish inference correctness or speed.
 
 <p align="center"><img src="docs/img/frontend.webp" alt="The Basalt web UI while a reply streams" width="720"></p>
 

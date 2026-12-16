@@ -43,7 +43,12 @@ __global__ void e2m1(unsigned* got, unsigned* alt) {
     bk::e2m1x8_bf16x2_via_f16(e2m1_word(i), t);
     for (int k = 0; k < 4; ++k) {
         unsigned d;
-        asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(t[k]), "r"(bk::e4m3x2_bf16x2_via_f16(s | (s << 8))));
+        const auto x = *reinterpret_cast<const __nv_bfloat162*>(&t[k]);
+        const unsigned scale_bits = bk::e4m3x2_bf16x2_via_f16(s | (s << 8));
+        const auto scale = *reinterpret_cast<const __nv_bfloat162*>(&scale_bits);
+        const __nv_bfloat162 pair = __floats2bfloat162_rn(__low2float(x) * __low2float(scale),
+                                                        __high2float(x) * __high2float(scale));
+        d = *reinterpret_cast<const unsigned*>(&pair);
         got[4 * i + k] = h[k];
         alt[4 * i + k] = d;
     }

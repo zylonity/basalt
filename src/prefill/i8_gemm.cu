@@ -1,3 +1,4 @@
+#include "basalt/kernels/tile_copy.cuh"
 // src/prefill/i8_gemm.cu - see include/basalt/prefill/i8_gemm.hpp.
 // Adapted from NInfer (Apache-2.0), src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh and
 // fp8_schedule.cuh (the row-scaled A8 TMA schedule): one producer warp streams 128-byte-swizzled TMA tiles of the
@@ -124,18 +125,17 @@ __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
 }
 __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
-    asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
+    asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.test_wait.parity.shared.b64 d, [%0], %1;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(su(b)), "r"(phase), "r"(0x989680u) : "memory");
 }
 __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su(b)) : "memory");
 }
 __device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
+    basalt::kernels::tile_copy::expect(bytes);
 }
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* map, int k, int row, unsigned long long* bar) {
-    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
-                 ::"r"(su(dst)), "l"(map), "r"(k), "r"(row), "r"(su(bar)) : "memory");
+    basalt::kernels::tile_copy::load(dst, map, k, row, bar);
 }
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(su(dst)), "l"(src) : "memory");
@@ -232,11 +232,11 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             mb_init(empty + s, C::WT * C::WR);
         }
         mb_init(landed, C::NT - 32);   // every consumer thread's copies
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        asm volatile("membar.cta;" ::: "memory");
     }
     __syncthreads();
     if (threadIdx.x < 32) {
-        if (threadIdx.x == 0) {
+        {
             int n = 0;   // the stages issued so far: the ring's slot and phase run on across pieces
             for_pieces([&](const Piece& pc) {
                 for (int kt = 0; kt < pc.kn; ++kt, ++n) {
@@ -313,7 +313,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                                bf[slot][mr][1]);
             }
             // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            asm volatile("membar.cta;" ::: "memory");
             // release once every lane of the warp has finished its shared reads
             __syncwarp();
             if (lane == 0) mb_arrive(empty + st);
@@ -519,17 +519,7 @@ using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, voi
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
 EncodeFn encode_fn() {
-    static const EncodeFn f = [] {
-        void* fp = nullptr;
-        cudaDriverEntryPointQueryResult q{};
-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
-            q != cudaDriverEntryPointSuccess) {
-            cudaGetLastError();
-            return (EncodeFn) nullptr;
-        }
-        return reinterpret_cast<EncodeFn>(fp);
-    }();
-    return f;
+    return &basalt::kernels::tile_copy::encode;
 }
 void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_rows) {
     const EncodeFn f = encode_fn();

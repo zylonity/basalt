@@ -1,3 +1,4 @@
+#include "basalt/kernels/ampere_mma.cuh"
 // src/prefill/moe_mxfp8.cu - see include/basalt/prefill/moe_mxfp8.hpp.
 #include "basalt/prefill/moe_mxfp8.hpp"
 
@@ -56,13 +57,21 @@ __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((r
 template <int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
-    constexpr unsigned short kBid = (unsigned short) KS;
-    constexpr unsigned short kTid = 0;
-    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
-                   "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+    float dot[4] = {};
+    basalt::kernels::ampere::mma_fp8(dot, a, b0, b1);
+    const int lane = threadIdx.x & 31, group = lane >> 2, t = lane & 3;
+    const unsigned sa0 = __shfl_sync(0xffffffffu, sfa, group * 4);
+    const unsigned sa1 = __shfl_sync(0xffffffffu, sfa, group * 4 + 1);
+    const unsigned sb0 = __shfl_sync(0xffffffffu, sfb, (2 * t) * 4);
+    const unsigned sb1 = __shfl_sync(0xffffffffu, sfb, (2 * t + 1) * 4);
+    auto scale = [](unsigned w) {
+        const unsigned e = (w >> (KS * 8)) & 255u;
+        return e == 0 ? __uint_as_float(0x00400000u) : __uint_as_float(e << 23);
+    };
+    c[0] += dot[0] * scale(sa0) * scale(sb0);
+    c[1] += dot[1] * scale(sa0) * scale(sb1);
+    c[2] += dot[2] * scale(sa1) * scale(sb0);
+    c[3] += dot[3] * scale(sa1) * scale(sb1);
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer

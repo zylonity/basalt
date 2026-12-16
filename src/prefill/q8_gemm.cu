@@ -1,3 +1,4 @@
+#include "basalt/kernels/tile_copy.cuh"
 // src/prefill/q8_gemm.cu - see include/basalt/prefill/q8_gemm.hpp.
 // Blackwell TMA + int8 tensor-core GEMM for block-32 Q8_0 matrices in planes:
 // - Large shapes (>= 12 waves at 128x128): 16-warp unified 128x128 double-buffered TMA kernel (70 KiB SMEM, 128 regs, 0 spills).
@@ -77,14 +78,14 @@ __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
 }
 __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
-    asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
+    asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.test_wait.parity.shared.b64 d, [%0], %1;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(su(b)), "r"(phase), "r"(0x989680u) : "memory");
 }
 __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su(b)) : "memory");
 }
 __device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
+    basalt::kernels::tile_copy::expect(bytes);
 }
 __device__ __forceinline__ void cp_mb_arrive(unsigned long long* b) {
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(b)) : "memory");
@@ -93,8 +94,7 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(su(dst)), "l"(src) : "memory");
 }
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* m, int k, int r, unsigned long long* b) {
-    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
-                 ::"r"(su(dst)), "l"(m), "r"(k), "r"(r), "r"(su(b)) : "memory");
+    basalt::kernels::tile_copy::load(dst, m, k, r, b);
 }
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 
@@ -119,7 +119,7 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
             mb_init(full_sc + s, 32);
             mb_init(empty + s, WT * WR);
         }
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        asm volatile("membar.cta;" ::: "memory");
     }
     __syncthreads();
 
@@ -144,7 +144,7 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
         for (int kt = 0; kt < p.k_tiles; ++kt) {
             const int st = kt & 1;
             mb_wait(empty + st, 1u ^ ((kt >> 1) & 1u));
-            if (lane == 0) {
+            {
                 mb_expect(full + st, (BT + BR) * BK);
                 tma2d(act + st * BT * BK, &p.tm[0], kt * BK, tok0, full + st);
                 tma2d(wt + st * BR * BK, &p.tm[1 + si], kt * BK, row0, full + st);
@@ -223,7 +223,7 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
                 }
             }
         }
-        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        asm volatile("membar.cta;" ::: "memory");
         __syncwarp();
         if (lane == 0) mb_arrive(empty + st);
     };
@@ -288,7 +288,7 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
             mb_init(full + s, 1);
             mb_init(full_sc + s, 64);
         }
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        asm volatile("membar.cta;" ::: "memory");
     }
     __syncthreads();
 
@@ -308,7 +308,7 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
 
     const auto issue_stage = [&](int kt) {
         const int st = kt & 1;
-        if (threadIdx.x == 0) {
+        if (threadIdx.x < 32) {
             mb_expect(full + st, (BT + BR) * BK);
             tma2d(act + st * BT * BK, &p.tm[0], kt * BK, tok0, full + st);
             tma2d(wt + st * BR * BK, &p.tm[1 + si], kt * BK, row0, full + st);
@@ -390,7 +390,7 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
                 }
             }
         }
-        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        asm volatile("membar.cta;" ::: "memory");
         __syncthreads();
     };
 
@@ -546,16 +546,7 @@ using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, voi
                               const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
                               CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
 EncodeFn encode_fn() {
-    static const EncodeFn f = []() -> EncodeFn {
-        void* fp = nullptr;
-        cudaDriverEntryPointQueryResult st{};
-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &st) !=
-                cudaSuccess ||
-            !fp)
-            return nullptr;
-        return reinterpret_cast<EncodeFn>(fp);
-    }();
-    return f;
+    return &basalt::kernels::tile_copy::encode;
 }
 
 void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_rows) {

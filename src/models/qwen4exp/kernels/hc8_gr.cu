@@ -96,8 +96,11 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
     namespace cg = cooperative_groups;
     constexpr int NW = DOWN_THREADS / 32;
     __shared__ float red[NW][DOWN_ROWS + 1][TT];   // the rows' dot products, then the sum of squares
-    __shared__ float part[DOWN_ROWS + 1][TT];
-    cg::cluster_group cl = cg::this_cluster();
+    __shared__ float parts[MAX_HC][DOWN_ROWS + 1][TT];
+    for (int stream = 0; stream < p.hc; ++stream) {
+    c = stream;
+    auto& part = parts[c];
+
     const int D = p.n * p.hc, nrows = p.lr + p.ninj, ns = p.n / 4;
     const int8_t* q[DOWN_ROWS];
     const uint16_t* s[DOWN_ROWS];
@@ -171,13 +174,18 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
         for (int w = 0; w < NW; ++w) v += red[w][r][t];
         part[r][t] = v;
     }
-    cl.sync();
+    __syncthreads();
+    if (grp == 0 && threadIdx.x < TT)
+        p.rs[t0 + threadIdx.x][c] = rsqrtf(part[DOWN_ROWS][threadIdx.x] / (float) p.n + p.eps);
+    }
+    const int nrows = p.lr + p.ninj;
+    const int t0 = p.t_base + (int) blockIdx.z * TT;
     for (int i = threadIdx.x; i < DOWN_ROWS * TT; i += DOWN_THREADS) {
         const int r = i / TT, t = i % TT, k = grp * DOWN_ROWS + r;
-        if (r % MAX_HC != c || k >= nrows) continue;
+        if (k >= nrows) continue;
         float v = 0.0f;
         for (int cc = 0; cc < p.hc; ++cc) {
-            const float* rp = cl.map_shared_rank(&part[0][0], cc);
+            const float* rp = &parts[cc][0][0];
             v = fmaf(rsqrtf(rp[DOWN_ROWS * TT + t] / (float) p.n + p.eps), rp[r * TT + t], v);
         }
         if (k < p.lr) {
@@ -187,12 +195,10 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
             p.inj_out[t0 + t][k - p.lr] = v;
         }
     }
-    if (grp == 0 && c < p.hc && threadIdx.x < TT)
-        p.rs[t0 + threadIdx.x][c] = rsqrtf(part[DOWN_ROWS][threadIdx.x] / (float) p.n + p.eps);
-    cl.sync();   // the other CTAs have read this one's partials
+
 }
 template <int TT>
-__global__ void __cluster_dims__(MAX_HC, 1, 1) __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {
+__global__ void __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {
     hc8_down<TT>(p, blockIdx.x, blockIdx.y);
 }
 
@@ -356,7 +362,7 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     const int full = n_tok / TILE, rest = n_tok % TILE;
     if (full > 0) {
         p.t_base = 0;
-        hc8_down_kernel<TILE><<<dim3((unsigned) MAX_HC, rows, (unsigned) full), DOWN_THREADS, 0, st>>>(p);
+        hc8_down_kernel<TILE><<<dim3(1, rows, (unsigned) full), DOWN_THREADS, 0, st>>>(p);
         hc8_up_kernel<TILE><<<dim3(cols, 1, (unsigned) full), UP_THREADS, 0, st>>>(p);
     }
     p.t_base = full * TILE;

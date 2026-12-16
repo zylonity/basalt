@@ -41,8 +41,8 @@ bool cpu_avx512_ok() {
         if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
         cpuid(7, 0);
         const unsigned ebx = r[1], ecx = r[2];
-        // F, BW, VL, VNNI, VBMI, and BMI2 (the i-quant rows' sign masks)
-        return ((ebx >> 16) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u) && ((ecx >> 1) & 1u) &&
+        // F, DQ, CD, BW, VL, VNNI, and BMI2 (the i-quant rows' sign masks)
+        return ((ebx >> 17) & 1u) && ((ebx >> 28) & 1u) && ((ebx >> 16) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u) &&
                ((ebx >> 8) & 1u);
     }();
     return ok;
@@ -67,34 +67,8 @@ bool cpu_avx2_ok() {
     return ok;
 }
 
-bool cpu_avxvnni_ok() {
-    static const bool ok = [] {
-        if (!cpu_avx2_ok()) return false;
-        unsigned r[4] = {0, 0, 0, 0};
-        platform::cpuid(0, 0, r);
-        if (r[0] < 7) return false;
-        platform::cpuid(7, 0, r);
-        if (r[0] < 1) return false;                        // leaf 7 has no sub-leaf 1
-        if (!((r[1] >> 8) & 1u)) return false;             // BMI2 (the i-quant rows' grid indices)
-        platform::cpuid(7, 1, r);
-        return ((r[0] >> 4) & 1u) != 0;                    // AVX-VNNI
-    }();
-    return ok;
-}
-
-bool cpu_avxvnni_int8_ok() {
-    static const bool ok = [] {
-        if (!cpu_avx2_ok()) return false;
-        unsigned r[4] = {0, 0, 0, 0};
-        platform::cpuid(0, 0, r);
-        if (r[0] < 7) return false;
-        platform::cpuid(7, 0, r);
-        if (r[0] < 1) return false;                        // leaf 7 has no sub-leaf 1
-        platform::cpuid(7, 1, r);
-        return ((r[3] >> 4) & 1u) != 0;                    // AVX-VNNI-INT8
-    }();
-    return ok;
-}
+bool cpu_avxvnni_ok() { return false; }
+bool cpu_avxvnni_int8_ok() { return false; }
 
 bool cpu_avx1_ok() {
     // AVX (Sandy Bridge, 2011): AVX + OSXSAVE with the OS saving the YMM state; FMA, F16C and AVX2 not needed.

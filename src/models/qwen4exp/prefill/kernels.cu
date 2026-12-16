@@ -1,3 +1,4 @@
+#include "basalt/kernels/ampere_mma.cuh"
 // src/models/qwen4exp/prefill/kernels.cu - see include/basalt/models/qwen4exp/prefill/kernels.hpp.
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"

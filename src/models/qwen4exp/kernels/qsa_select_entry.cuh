@@ -203,49 +203,7 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 namespace {
 bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream) {
-    if (nq <= 0) return true;
-    if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s) || nq > 65535 || max_blocks <= 0) return false;
-    const int64_t per_cta = (max_blocks + CL_N - 1) / CL_N;
-    if (per_cta > 0xffff) return false;   // at most this many blocks can land in a single 16-bit bin
-    const auto kern = block_topk_cluster_kernel;
-    // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not. It needs thread-block clusters (the
-    // card's) AND code built for it: a build with only older code JIT-compiles their PTX, whose
-    // copy of this kernel is a trap - the function's PTX version says which.
-    static std::atomic<int> ok[64];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    int okv = ok[dev].load(std::memory_order_acquire);
-    if (okv == 0) {
-        int major = 0;
-        cudaFuncAttributes fa{};
-        const bool code = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          major >= 9 &&
-                          cudaFuncGetAttributes(&fa, kern) == cudaSuccess && fa.ptxVersion >= 90 &&
-                          fa.binaryVersion >= 90;
-        cudaGetLastError();
-        okv = code ? 1 : 2;
-        ok[dev].store(okv, std::memory_order_release);
-    }
-    if (okv != 1) return false;
-    cudaLaunchConfig_t cfg{};
-    cudaLaunchAttribute at[2];
-    at[0].id = cudaLaunchAttributeClusterDimension;
-    at[0].val.clusterDim.x = CL_N;
-    at[0].val.clusterDim.y = 1;
-    at[0].val.clusterDim.z = 1;
-    cfg.gridDim = dim3(CL_N, (unsigned) nq, 1);
-    cfg.blockDim = dim3(CL_T, 1, 1);
-    cfg.stream = (cudaStream_t) stream;
-    cfg.attrs = at;
-    cfg.numAttrs = 1;
-    if (pdl_launch_wanted()) {   // a dependent of the scores kernel
-        at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        at[1].val.programmaticStreamSerializationAllowed = 1;
-        cfg.numAttrs = 2;
-    }
-    const cudaError_t e = cudaLaunchKernelEx(&cfg, kern, scores, steps, max_blocks, cap, ids);
-    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk cluster: %s", cudaGetErrorString(e)); std::exit(1); }
-    return true;
+    return false;
 }
 }  // namespace
 

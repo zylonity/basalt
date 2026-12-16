@@ -132,10 +132,10 @@ __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemm
                             smem_addr(as + row * 64 + swz(row, s * 32 + a_col)));
                 asc[mt] = *(const uint32_t*) (as + kACodeBytes + (mt * 16 + sfa_row) * 8 + 4 * s);
             }
+            unsigned bf[4][2];
 #pragma unroll
-            for (int mt = 0; mt < 4; ++mt)
-#pragma unroll
-                for (int r = 0; r < 4; ++r) mma_fp4(acc[mt][r], af[mt], b0r[r], b1r[r], asc[mt], sb[r]);
+            for (int r = 0; r < 4; ++r) { bf[r][0] = b0r[r]; bf[r][1] = b1r[r]; }
+            basalt::kernels::ampere::mma_fp4_tile(acc, af, bf, asc, sb);
         }
     }
     cp_wait<0>();

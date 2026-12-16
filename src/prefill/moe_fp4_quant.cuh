@@ -1,3 +1,4 @@
+#include "basalt/kernels/ampere_mma.cuh"
 // src/prefill/moe_fp4_quant.cuh - the planning kernels (tile offsets, block offsets, rebase) and the FP4
 // quantizers (FP32, FP16 and BF16 rows to two-term FP4 tiles) of moe_fp4.cu.
 #pragma once
@@ -80,8 +81,7 @@ __device__ __forceinline__ void e2m1_block(const float* x, float inv, uint32_t* 
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         unsigned short c;
-        asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-            : "=h"(c) : "f"(x[j] * inv), "f"(x[j + 8] * inv));
+        c = static_cast<unsigned short>(basalt::kernels::ampere::quant_fp4_pair(x[j] * inv, x[j + 8] * inv));
         w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
     }
 }
@@ -212,8 +212,7 @@ __global__ void quantize_kernel(const XT* __restrict__ x, const int32_t* __restr
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 unsigned short c;
-                asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-                    : "=h"(c) : "f"(v[j]), "f"(v[j + 8]));
+                c = static_cast<unsigned short>(basalt::kernels::ampere::quant_fp4_pair(v[j], v[j + 8]));
                 w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
             }
         }

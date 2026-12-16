@@ -1,3 +1,4 @@
+#include "basalt/kernels/tile_copy.cuh"
 #pragma once
 // src/kernels/cuda/expert_tma.cuh - expert_tile.cuh's NVFP4 products on a producer/consumer pipeline: the same work items
 // (ROWS weight rows x one tile of up to TT entries of one expert over the whole K) and the same arithmetic, so an entry's
@@ -47,7 +48,7 @@ __device__ __forceinline__ void bar_init(uint64_t* b, uint32_t n) {
 }
 __device__ __forceinline__ void bar_wait(uint64_t* b, uint32_t phase) {
     asm volatile("{\n.reg .pred done;\nwait_%=:\n"
-                 "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
+                 "mbarrier.test_wait.parity.shared.b64 done, [%0], %1;\n"
                  "@done bra end_%=;\nbra wait_%=;\nend_%=:\n}\n" ::"r"(smem_u32(b)), "r"(phase), "r"(0x989680u)
                  : "memory");
 }
@@ -59,13 +60,12 @@ __device__ __forceinline__ void cp_arrive(uint64_t* b) {
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_u32(b)) : "memory");
 }
 // a stage's generic-proxy reads ordered before its async-proxy refill
-__device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+__device__ __forceinline__ void fence_reads() { asm volatile("membar.cta;" ::: "memory"); }
 __device__ __forceinline__ void bar_expect_tx(uint64_t* b, uint32_t bytes) {
-    asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
+    basalt::kernels::tile_copy::expect(bytes, false);
 }
-__device__ __forceinline__ void bulk_g2s(void* dst, const void* src, uint32_t bytes, uint64_t* b, uint64_t pol) {
-    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
-                 ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(b)), "l"(pol) : "memory");
+__device__ __forceinline__ void bulk_g2s(void* dst, const void* src, uint32_t bytes, uint64_t* b) {
+    basalt::kernels::tile_copy::bulk(smem_u32(dst), src, bytes, smem_u32(b));
 }
 
 /// One consumer warp's products of one item: acc over the item's KC stages (from stage s), freeing each stage.
@@ -170,17 +170,16 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
             if (pw == 0 && lane == 0) {
                 int* hd = reinterpret_cast<int*>(A + C::A_SLOT);
                 hd[0] = gi; hd[1] = e0; hd[2] = n;
-                const uint64_t pol = evict_first_policy();
                 if constexpr (GU) {
                     constexpr uint32_t half_b = (C::ROWS / 2) * C::RS;
                     const size_t row_off = (size_t) (rblk * C::ROWS / 2) * C::ROWB;
                     bar_expect_tx(full + s, 2 * half_b);
-                    bulk_g2s(W, blob + row_off, half_b, full + s, pol);
-                    bulk_g2s(W + half_b, blob + L.up_off + row_off, half_b, full + s, pol);
+                    bulk_g2s(W, blob + row_off, half_b, full + s);
+                    bulk_g2s(W + half_b, blob + L.up_off + row_off, half_b, full + s);
                 } else {
                     constexpr uint32_t tot_b = C::ROWS * C::RS;
                     bar_expect_tx(full + s, tot_b);
-                    bulk_g2s(W, blob + L.down_off + (size_t) (rblk * C::ROWS) * C::ROWB, tot_b, full + s, pol);
+                    bulk_g2s(W, blob + L.down_off + (size_t) (rblk * C::ROWS) * C::ROWB, tot_b, full + s);
                 }
                 bar_arrive(full + s);
             }
@@ -293,7 +292,7 @@ __device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
             bar_init(full + s, 32 * C::PW + 1);   // the producer lanes' copies and the header
             bar_init(empty + s, C::CW);
         }
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        asm volatile("membar.cta;" ::: "memory");
     }
 }
 

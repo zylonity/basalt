@@ -6,7 +6,7 @@
 //
 // A window never writes the recurrent state, so a rejected draft never touches it and nothing is snapshotted.  Every
 // value is the one the per-stage kernels produce (the same operations on the same values in the same order), so a
-// token's outputs do not depend on T or its column.  Needs thread-block clusters.
+// token's outputs do not depend on T or its column.
 //
 // Geometry: state size 128; key and value heads, the block width (a multiple of 256 up to 5120) and the output
 // gate's activation (GdnGate) are the model's.  State layout [S rows][h_v][S cols] fp32, then the conv history
@@ -39,7 +39,7 @@ struct DecRecArgs {
     float* beta = nullptr;
     float* y = nullptr;              // optional fp32 output, token t at y + t * h_v * S
     uint16_t* y16 = nullptr;         // optional bf16 output, laid out as y
-    float* o = nullptr;              // dec_gdn_rec_split: the raw (pre-norm) output, laid out as y
+    float* o = nullptr;              // recurrence scratch, laid out as y; dec_gdn_rec may reuse y when null
     void* yq = nullptr;              // q8_1 of the output, token t at block t * h_v * S / 32
     int C = 0, n_embd = 0, h_k = 0, h_v = 0;
     float eps = 0.0f;
@@ -63,8 +63,8 @@ struct DecRecArgs {
 };
 /// The block widths dec_gdn_rec is built for.
 bool dec_gdn_rec_supported(int n_embd);
-/// The recurrence of tokens [0, n_tok) from the untouched state; one cluster of four blocks per value head (of the
-/// head map's value heads when a.nk > 0).
+/// The recurrence of tokens [0, n_tok) from the untouched state, followed by the gated norm.
+/// Needs o (or y) as scratch; the head map selects the value heads when a.nk > 0.
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream);
 
 /// A window of several sequences ("segments"): each segment is n consecutive rows with its own GDN state.  The table

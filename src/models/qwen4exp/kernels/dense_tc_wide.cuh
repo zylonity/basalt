@@ -1,3 +1,4 @@
+#include "basalt/kernels/tile_copy.cuh"
 // src/models/qwen4exp/kernels/dense_tc_wide.cuh - the wide-window kernels of dense_tc.cu: the int8-row form for more
 // columns than one mma takes, in a launch of its own and over a matrix pair, with the partial-sum trees.
 #pragma once
@@ -21,7 +22,7 @@ namespace {
 // 512-value chunks u = q mod Q, in order - and adds them in that layout's order, so every column has the bits of a
 // launch of its columns alone (and of one column alone).
 enum WideTree { kWideTile = 0, kWideOne = 1, kWideS1 = 2, kWideS2 = 3 };
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__)
 template<int Q, int TREE>
 __device__ __forceinline__ float wide_tree(const float (&r)[4][Q]) {
     if constexpr (TREE == kWideTile) {
@@ -52,7 +53,7 @@ __device__ __forceinline__ float wide_tree(const float (&r)[4][Q]) {
 template<int Q, int TREE, int NW>
 __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, PairMat m1, const uint8_t* __restrict__ x,
                                                                int n_in, int ncols, int nslot) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__)
     extern __shared__ __align__(128) uint8_t smem[];
     uint64_t* bar = reinterpret_cast<uint64_t*>(smem);
     uint8_t* slots = smem + 128;
@@ -71,16 +72,15 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, P
         const int nr = min(16, m.n_out - lt * 16);
         const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i % nslot) * tb);
         const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot));
-        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"((uint32_t) (nr * row_bytes)) : "memory");
+        basalt::kernels::tile_copy::expect((uint32_t) (nr * row_bytes));
         // a row each into a padded stride: the eight rows a fragment read takes sit in different banks
         for (int r = 0; r < nr; ++r)
-            asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                         ::"r"(sb + (uint32_t) (r * stride)), "l"(m.w + (size_t) (lt * 16 + r) * row_bytes), "r"((uint32_t) row_bytes), "r"(bb) : "memory");
+            basalt::kernels::tile_copy::bulk(sb + (uint32_t) (r * stride), m.w + (size_t) (lt * 16 + r) * row_bytes, (uint32_t) row_bytes, bb);
     };
     if (tid == 0) {
         for (int q = 0; q < nslot; ++q)
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"((uint32_t) __cvta_generic_to_shared(bar + q)));
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        asm volatile("membar.cta;" ::: "memory");
         for (int i = 0; i < nslot && i < mine; ++i) issue(i);
     }
     __syncthreads();
@@ -94,7 +94,7 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, P
             uint32_t done = 0;
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot)), par = (uint32_t) (i / nslot) & 1u;
             do {
-                asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
+                asm volatile("{\n .reg .pred p;\n mbarrier.test_wait.parity.shared.b64 p, [%1], %2;\n"
                              " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
             } while (!done);
         }
@@ -157,19 +157,17 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, P
         if (i == mine - 1) pdl_launch_dependents();
         __syncthreads();   // every warp is done with the slot
         if (tid == 0 && i + nslot < mine) {
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            asm volatile("membar.cta;" ::: "memory");
             issue(i + nslot);
         }
     }
-#elif defined(__CUDA_ARCH__)
-    __trap();
 #endif
 }
 
 template<int Q, int TREE, int NW>
 __global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, PairMat m1, const uint8_t* __restrict__ x,
                                                                int n_in, int ncols, int nslot) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__)
     extern __shared__ __align__(128) uint8_t smem[];
     uint64_t* bar = reinterpret_cast<uint64_t*>(smem);
     float* part = reinterpret_cast<float*>(smem + 128);
@@ -189,16 +187,15 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, Pair
         const int nr = min(16, m.n_out - lt * 16);
         const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i % nslot) * tb);
         const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot));
-        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"((uint32_t) (nr * row_bytes)) : "memory");
+        basalt::kernels::tile_copy::expect((uint32_t) (nr * row_bytes));
         // a row each into a padded stride: the eight rows a fragment read takes sit in different banks
         for (int r = 0; r < nr; ++r)
-            asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                         ::"r"(sb + (uint32_t) (r * stride)), "l"(m.w + (size_t) (lt * 16 + r) * row_bytes), "r"((uint32_t) row_bytes), "r"(bb) : "memory");
+            basalt::kernels::tile_copy::bulk(sb + (uint32_t) (r * stride), m.w + (size_t) (lt * 16 + r) * row_bytes, (uint32_t) row_bytes, bb);
     };
     if (tid == 0) {
         for (int q = 0; q < nslot; ++q)
             asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"((uint32_t) __cvta_generic_to_shared(bar + q)));
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        asm volatile("membar.cta;" ::: "memory");
         for (int i = 0; i < nslot && i < mine; ++i) issue(i);
     }
     __syncthreads();
@@ -212,7 +209,7 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, Pair
             uint32_t done = 0;
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot)), par = (uint32_t) (i / nslot) & 1u;
             do {
-                asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
+                asm volatile("{\n .reg .pred p;\n mbarrier.test_wait.parity.shared.b64 p, [%1], %2;\n"
                              " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
             } while (!done);
         }
@@ -286,12 +283,10 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, Pair
         if (i == mine - 1) pdl_launch_dependents();
         __syncthreads();   // every warp is done with the slot
         if (tid == 0 && i + nslot < mine) {
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            asm volatile("membar.cta;" ::: "memory");
             issue(i + nslot);
         }
     }
-#elif defined(__CUDA_ARCH__)
-    __trap();
 #endif
 }
 

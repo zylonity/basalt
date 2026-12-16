@@ -41,19 +41,13 @@ inline float h2f(const uint8_t* p) {
     return out;
 }
 
-/// 2-bit unpack via VPMULTISHIFTQB.
-///
-/// ARGUMENT ORDER IS (control, data), determined empirically: the Intel guide states
-/// (a=data, b=control), and following it produces wrong codes.  Within each 64-bit lane, output byte i is `(u16 >> 2i) & 0xFF`, so AND 3 yields the
-/// eight 2-bit codes in order.
-///
-/// The result is the 32 codes of ONE ACTIVATION CHUNK (4 qword lanes), which is the unit the Q8_1 scale is
-/// defined on - not the 64-weight block.
+/// Expand each packed 16-bit group into eight bytes containing its two-bit codes.
 inline __m256i unpack_q2_0(const uint8_t* codes) {
     const __m128i packed = _mm_loadl_epi64((const __m128i*) codes);   // 8 bytes -> 4 u16 in the low half
     const __m256i lanes = _mm256_cvtepu16_epi64(packed);              // 4 qwords, 8 codes each
-    const __m256i ctrl = _mm256_set1_epi64x((long long) 0x0E0C0A0806040200ULL);
-    return _mm256_and_si256(_mm256_multishift_epi64_epi8(ctrl, lanes), _mm256_set1_epi8(3));
+    __m256i x = _mm256_and_si256(_mm256_or_si256(lanes, _mm256_slli_epi64(lanes, 24)), _mm256_set1_epi64x(0x000000ff000000ffLL));
+    x = _mm256_and_si256(_mm256_or_si256(x, _mm256_slli_epi64(x, 12)), _mm256_set1_epi64x(0x000f000f000f000fLL));
+    return _mm256_and_si256(_mm256_or_si256(x, _mm256_slli_epi64(x, 6)), _mm256_set1_epi64x(0x0303030303030303LL));
 }
 
 /// 32 codes against 32 int8 activations. Codes 0 contribute nothing to `sum(c*xhat)`, so the zero lanes the
@@ -78,8 +72,9 @@ inline float hsum_ps(__m256 v) {
 inline __m512i unpack64_q2_0(const uint8_t* codes) {
     const __m128i packed = _mm_loadu_si128((const __m128i*) codes);          // 8 u16 = 64 codes
     const __m512i lanes = _mm512_cvtepu16_epi64(packed);                    // 8 qwords, 8 codes each
-    const __m512i ctrl = _mm512_set1_epi64((long long) 0x0E0C0A0806040200ULL);
-    return _mm512_and_si512(_mm512_multishift_epi64_epi8(ctrl, lanes), _mm512_set1_epi8(3));
+    __m512i x = _mm512_and_si512(_mm512_or_si512(lanes, _mm512_slli_epi64(lanes, 24)), _mm512_set1_epi64(0x000000ff000000ffLL));
+    x = _mm512_and_si512(_mm512_or_si512(x, _mm512_slli_epi64(x, 12)), _mm512_set1_epi64(0x000f000f000f000fLL));
+    return _mm512_and_si512(_mm512_or_si512(x, _mm512_slli_epi64(x, 6)), _mm512_set1_epi64(0x0303030303030303LL));
 }
 
 // For blocks [b0, b0+nb) (nb <= 8): p[2i+h] = d_{b0+i} * xscale[2(b0+i)+h], dd[2i+h] = d_{b0+i}.
@@ -171,9 +166,9 @@ const char* CpuFeatures::reason() const {
     // Named individually: "AVX-512 not supported" sends a user looking for a new CPU when the machine may have
     // AVX-512F and be missing only VNNI, which is a much narrower and more explicable gap.
     static char buf[160];
-    std::snprintf(buf, sizeof buf, "missing %s%s%s%s%s", avx512f ? "" : "AVX512F ",
+    std::snprintf(buf, sizeof buf, "missing %s%s%s%s", avx512f ? "" : "AVX512F ",
                   avx512bw ? "" : "AVX512BW ", avx512vl ? "" : "AVX512VL ",
-                  avx512_vnni ? "" : "AVX512-VNNI ", avx512_vbmi ? "" : "AVX512-VBMI");
+                  avx512_vnni ? "" : "AVX512-VNNI");
     return buf;
 }
 
@@ -190,7 +185,6 @@ CpuFeatures cpu_features() {
     f.avx512bw = (ebx >> 30) & 1u;
     f.avx512vl = (ebx >> 31) & 1u;
     f.avx512_vnni = (ecx >> 11) & 1u;
-    f.avx512_vbmi = (ecx >> 1) & 1u;
     return f;
 }
 

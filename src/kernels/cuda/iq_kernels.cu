@@ -1,3 +1,4 @@
+#include "basalt/kernels/tile_copy.cuh"
 // src/kernels/cuda/iq_kernels.cu - see include/basalt/kernels/iq_kernels.hpp.
 //
 // The dot products (vec_dot_*_q8_1), the dequantizers and the q8_1 quantizer are transcribed from llama.cpp

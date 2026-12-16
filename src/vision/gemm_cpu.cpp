@@ -135,8 +135,6 @@ void gemm_bf16w(const float* X, const uint16_t* W, float* Y, int M, int N, int K
         std::fill_n(Y, static_cast<size_t>(M) * N, 0.0f);
         return;
     }
-    static const bool has_bf16 = cpu_has_bf16();
-    if (round_x && has_bf16) { gemm_bf16_avx512(X, W, Y, M, N, K, threads); return; }
 
     threads = std::max(1, threads);
     if (round_x) {

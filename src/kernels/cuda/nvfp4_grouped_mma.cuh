@@ -48,21 +48,21 @@ template<int K> constexpr int kMxSteps = (K / 32 + 7) / 8;
 template<int TY, int K, bool GU, int CT>
 constexpr size_t kNvSmemBytes = (size_t) kNvStages<GU> * kNvTileBytes<TY, K> + (size_t) 8 * CT * kNvSubRows * 9 * 4;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__)
 __device__ __forceinline__ unsigned gu_su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void gu_mb_wait(unsigned long long* b, unsigned phase) {
-    asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
+    asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.test_wait.parity.shared.b64 d, [%0], %1;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(gu_su(b)), "r"(phase), "r"(0x989680u) : "memory");
 }
 // thread 0: `bytes` from `src` into `dst`, completing on `bar`
 __device__ __forceinline__ void tile_load(uint8_t* dst, unsigned long long* bar, const uint8_t* src, unsigned bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(gu_su(bar)), "r"(bytes) : "memory");
-    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                 ::"r"(gu_su(dst)), "l"(src), "r"(bytes), "r"(gu_su(bar)) : "memory");
+    basalt::kernels::tile_copy::expect(bytes);
+    basalt::kernels::tile_copy::bulk(gu_su(dst), src, bytes, gu_su(bar));
 }
 // thread 0: `bytes` from `src` into L2
 __device__ __forceinline__ void tile_prefetch(const uint8_t* src, unsigned bytes) {
-    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"(bytes) : "memory");
+    { for (size_t copy_off = 0; copy_off < bytes; copy_off += 128)
+ asm volatile("prefetch.global.L2 [%0];" :: "l"(reinterpret_cast<const char*>(src) + copy_off)); }
 }
 #endif
 
@@ -100,7 +100,7 @@ __device__ __forceinline__ void nv_cols_load(NvCols<K, CT>& x, const block_q8_1*
 template<int K, int CU, int CT>
 __device__ __forceinline__ void nv_tile_mma(const uint8_t* wra, const uint8_t* wrb, const NvCols<K, CT>& x, int wp, int t,
                                             float (&acc)[CT][4][4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__)
 #pragma unroll
     for (int j = 0; j < kNvSteps<K>; ++j) {
         const int s = j & 3, kk = wp + 8 * j;
@@ -195,7 +195,7 @@ __device__ __forceinline__ uint32_t ue4m3_half2(uint32_t x) {
 template<int TY, int K, int CU, int CT>
 __device__ __forceinline__ void mx_tile_mma(const uint8_t* wra, const uint8_t* wrb, const MxCols<K, CT>& x, int wp, int t,
                                             float (&acc)[CT][4][4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__)
 #pragma unroll
     for (int j = 0; j < kMxSteps<K>; ++j) {
         const int u = wp + 8 * j;
@@ -270,7 +270,7 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
                                                    NativeExpertLayout L,
                                                    float* __restrict__ out0,
                                                    float* __restrict__ out1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__)
     constexpr int RB = kNvRowBytes<TY, K>, TB = kNvTileBytes<TY, K>, NS = kNvStages<GU>;
     if constexpr (!DEP) pdl_launch_dependents();
     constexpr int C = 8 * CT;
@@ -328,7 +328,7 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
     };
     if (tid == 0 && i0 < i1) {
         for (int j = 0; j < NS; ++j) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(gu_su(&bar[j])) : "memory");
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        asm volatile("membar.cta;" ::: "memory");
         for (int j = 0; j < NS && i0 + j < i1; ++j) request(i0 + j, j);
     }
     if constexpr (DEP) {

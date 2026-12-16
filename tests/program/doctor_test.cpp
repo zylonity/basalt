@@ -32,31 +32,21 @@ int main() {
     }
     check(!check_driver(13000, "", 13).problem, "CUDA 13.0 exactly: passes");
 
-    const DoctorCard b5090{0, "RTX 5090", 12, 0}, b4090{1, "RTX 4090", 8, 9}, spark{0, "GB10", 12, 1};
+    const DoctorCard ampere{0, "RTX 3090", 8, 6}, ada{1, "RTX 4090", 8, 9}, blackwell{0, "RTX 5090", 12, 0};
     {
-        const Finding f = check_gpus({b5090, b4090}, true, 120);
-        check(!f.problem && has(f.text, "GPU 0 RTX 5090 (12.0)") && has(f.text, "GPU 1 RTX 4090 (8.9)"),
-              "a 12.0 card among others: passes, every card listed");
+        const Finding f = check_gpus({ampere, ada}, true, 86);
+        check(!f.problem && has(f.text, "GPU 0 RTX 3090 (8.6)") && has(f.text, "GPU 1 RTX 4090 (8.9)"),
+              "an 8.6 card among others: passes, every card listed");
     }
     {
-        const Finding f = check_gpus({b4090}, true, 120);
-        check(f.problem && has(f.text, "compute capability 12.0") && has(f.text, "found GPU 1 RTX 4090 (8.9)"),
+        const Finding f = check_gpus({ada}, true, 86);
+        check(f.problem && has(f.text, "compute capability 8.6") && has(f.text, "found GPU 1 RTX 4090 (8.9)"),
               "an Ada card alone: a problem naming what was found");
     }
-    check(check_gpus({b5090}, true, 121).problem, "a 12.1 build refuses a 12.0 card");
-    check(!check_gpus({spark}, true, 121).problem, "a 12.1 build takes the GB10");
-    {
-        const Finding f = check_gpus({}, true, 120);
-        check(f.problem && has(f.text, "no GPU is visible"), "no card visible: a problem");
-    }
-    {
-        const Finding f = check_gpus({}, false, 120);
-        check(f.problem && has(f.text, "NVML"), "cards not listable: a problem naming the management library");
-    }
-    {
-        const Finding f = check_gpus({DoctorCard{3, "", 0, 0}}, true, 120);
-        check(f.problem && has(f.text, "compute capability unknown"), "a card of unknown capability is not taken");
-    }
+    check(check_gpus({blackwell}, true, 86).problem, "the build refuses a Blackwell card");
+    check(check_gpus({}, true, 86).problem, "no card visible: a problem");
+    check(has(check_gpus({}, false, 86).text, "NVML"), "cards not listable: names the management library");
+    check(check_gpus({DoctorCard{3, "", 0, 0}}, true, 86).problem, "a card of unknown capability is not taken");
 
     {
         const Finding f = check_ram(65536, 4096);

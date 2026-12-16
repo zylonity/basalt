@@ -1,3 +1,4 @@
+#include "basalt/kernels/tile_copy.cuh"
 namespace mkc {
 
 // the model's widths: MID_N the hidden size, MID_HV the GDN value heads (16 key heads of 128); MID_TUNED keeps the
@@ -83,7 +84,7 @@ __device__ __forceinline__ void barn(int id, int n) { asm volatile("bar.sync %0,
 #define mwait(b, p) mkb_mwait(smem_u32(b), p, __LINE__)
 // thread / block index read opaquely: values derived from them are recomputed per phase instead of being hoisted
 // out of the layer loop (and spilled: a local-memory reload after an acquire is an L2 round trip)
-__device__ __forceinline__ void pfence() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+__device__ __forceinline__ void pfence() { asm volatile("membar.cta;" ::: "memory"); }
 __device__ __forceinline__ void spin_ge(const unsigned* c, unsigned target) {
     if (ldacq(c) < target) {
         const unsigned long long t0_ = mkb_now();
@@ -93,7 +94,7 @@ __device__ __forceinline__ void spin_ge(const unsigned* c, unsigned target) {
 }
 __device__ __forceinline__ void hop_copy(const unsigned* ctr, unsigned target, void* dst, const void* src, unsigned bytes, uint64_t* bar) {
     spin_ge(ctr, target);
-    asm volatile("fence.proxy.async.global;" ::: "memory");
+    asm volatile("membar.gl;" ::: "memory");
     pfence();
     mbar_expect_tx(bar, bytes);
     bulk_g2s(dst, src, bytes, bar);
@@ -103,7 +104,8 @@ __device__ __forceinline__ void pf_l2(const void* p, size_t n) {   // n multiple
 #pragma unroll 1
     for (size_t o = 0; o < n; o += 32768) {
         const unsigned sz = (unsigned) (n - o < 32768 ? n - o : 32768);
-        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(c + o), "r"(sz) : "memory");
+        { for (size_t copy_off = 0; copy_off < sz; copy_off += 128)
+ asm volatile("prefetch.global.L2 [%0];" :: "l"(reinterpret_cast<const char*>(c + o) + copy_off)); }
     }
 }
 
@@ -130,16 +132,9 @@ constexpr bool I8ROW_FITS = OFF_REC >= 16 * one_row_stride((O_NIN / 256) * 256) 
 extern __shared__ __align__(128) char sm_dyn[];
 // weight copies: L2 evict-first policy (read once per layer; keeps the kernel's code and the activations in L2)
 __device__ __forceinline__ void bulk_w2s(void* dst, const void* src, unsigned bytes, uint64_t* bar) {
-#ifdef MK_NOEF
     bulk_g2s(dst, src, bytes, bar);
-#else
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
-                 ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)), "l"(pol) : "memory");
-#endif
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__)
 __device__ __forceinline__ unsigned ldca32(const void* p) { unsigned v; asm volatile("ld.global.ca.u32 %0,[%1];" : "=r"(v) : "l"(p)); return v; }
 __device__ __forceinline__ unsigned short ldca16(const void* p) { unsigned short v; asm volatile("ld.global.ca.u16 %0,[%1];" : "=h"(v) : "l"(p)); return v; }
 // pair_xfrag with L1-cached loads (L1 invalidated by the acquire): the replicas are written in this kernel (the nc path is only for kernel-constant data)

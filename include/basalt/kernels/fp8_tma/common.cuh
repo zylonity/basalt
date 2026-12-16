@@ -1,3 +1,5 @@
+#include "basalt/kernels/ampere_mma.cuh"
+#include "basalt/kernels/tile_copy.cuh"
 // include/basalt/kernels/fp8_tma/common.cuh - device primitives of NInfer's kernels (Apache-2.0, see THIRD_PARTY_LICENSES),
 // ported verbatim for the kernels that follow NInfer's code: memory and cache hints, ldmatrix and the FP8/BF16 MMAs,
 // cp.async and mbarrier/TMA pipelines, warp and block reductions, BF16 and E4M3 conversions, PDL, launch helpers.
@@ -119,16 +121,10 @@ __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float&
 // existing row scales in FP32 after the MMA. No operand repacking is needed.
 __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
                                              unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
-    constexpr unsigned kUnitScale8 = 0x7Fu;
-    constexpr unsigned short kScaleBlockId = 0;
-    constexpr unsigned short kScaleThreadId = 0;
-    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X."
-                 "m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, "
-                 "{%10}, {%11,%12}, {%13}, {%14,%15};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(kUnitScale8), "h"(kScaleBlockId),
-                   "h"(kScaleThreadId), "r"(kUnitScale8), "h"(kScaleBlockId), "h"(kScaleThreadId));
+    float c[4] = {c0, c1, c2, c3};
+    const unsigned a[4] = {a0, a1, a2, a3};
+    basalt::kernels::ampere::mma_fp8(c, a, b0, b1);
+    c0 = c[0]; c1 = c[1]; c2 = c[2]; c3 = c[3];
 }
 
 // ---- pipeline -----------------------------------------------------------------------------------------------------
@@ -178,7 +174,7 @@ __device__ __forceinline__ void cta_mbarrier_wait(std::uint64_t* barrier, std::u
     asm volatile("{\n"
                  ".reg .pred done;\n"
                  "wait_loop_%=: \n"
-                 "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
+                 "mbarrier.test_wait.parity.shared.b64 done, [%0], %1;\n"
                  "@done bra wait_done_%=;\n"
                  "bra wait_loop_%=;\n"
                  "wait_done_%=: \n"
@@ -193,30 +189,23 @@ __device__ __forceinline__ void cta_mbarrier_arrive(std::uint64_t* barrier) {
 }
 
 __device__ __forceinline__ void cta_mbarrier_arrive_expect_tx(std::uint64_t* barrier, std::uint32_t bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
-                 :
-                 : "r"(smem_addr(barrier)), "r"(bytes)
-                 : "memory");
+    basalt::kernels::tile_copy::expect(bytes);
 }
 
 // A consumer's generic-proxy reads of a stage, ordered before the producer's async-proxy refill of it: the empty arrive
 // alone orders them only against generic writes, so a late shared read could see the next tile.
 __device__ __forceinline__ void cta_fence_reads_before_refill() {
-    asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
+    asm volatile("membar.cta;" : : : "memory");
 }
 
 __device__ __forceinline__ void cta_mbarrier_fence_init() {
-    asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
+    asm volatile("membar.cta;" : : : "memory");
 }
 
 // The caller owns tensor-map geometry, shared layout, and mbarrier transaction accounting.
 __device__ __forceinline__ void tma_load_2d(void* destination, const CUtensorMap* map, int c0, int c1,
                                             std::uint64_t* barrier) {
-    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
-                 "[%0], [%1, {%2, %3}], [%4];"
-                 :
-                 : "r"(smem_addr(destination)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(barrier))
-                 : "memory");
+    basalt::kernels::tile_copy::load(destination, map, c0, c1, barrier);
 }
 
 // ---- reductions ---------------------------------------------------------------------------------------------------
@@ -304,21 +293,9 @@ __device__ __forceinline__ float2 bf16x2_bits_to_float2(std::uint32_t bits) {
 }
 
 __device__ __forceinline__ unsigned fp8_e4m3x2_to_bf16x2_bits(unsigned packed) {
-#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
-    unsigned result;
-    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(result) : "h"(static_cast<std::uint16_t>(packed)));
-    return result;
-#else
-    __nv_fp8x2_e4m3 fp8;
-    fp8.__x = static_cast<std::uint16_t>(packed);
-    const __half2 half_pair = static_cast<__half2>(fp8);
-    union {
-        __nv_bfloat162 pair;
-        unsigned bits;
-    } result;
-    result.pair = __halves2bfloat162(__nv_bfloat16(__low2half(half_pair)), __nv_bfloat16(__high2half(half_pair)));
-    return result.bits;
-#endif
+    const __half2 h = ampere::half2(ampere::fp8_pair(packed));
+    const __nv_bfloat162 b = __floats2bfloat162_rn(__low2float(h), __high2float(h));
+    return *reinterpret_cast<const unsigned*>(&b);
 }
 
 __device__ __forceinline__ float2 fp8_code2_to_float2(std::uint16_t storage) {
@@ -341,25 +318,20 @@ struct LaunchConfig {
 template <class... KernelArgs, class... CallArgs>
 [[nodiscard]] inline cudaError_t launch_dependent(const LaunchConfig& launch, void (*kernel)(KernelArgs...),
                                                   CallArgs&&... args) {
-    cudaLaunchAttribute attribute{};
-    attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attribute.val.programmaticStreamSerializationAllowed = 1;
     cudaLaunchConfig_t config{};
     config.gridDim = launch.grid;
     config.blockDim = launch.block;
     config.dynamicSmemBytes = launch.dynamic_smem_bytes;
     config.stream = launch.stream;
-    config.attrs = &attribute;
-    config.numAttrs = 1;
     return cudaLaunchKernelEx(&config, kernel, std::forward<CallArgs>(args)...);
 }
 
 // Every producer CTA must call this at least once or exit. This enables dependent scheduling but does not make
 // producer writes visible to the consumer.
-__device__ __forceinline__ void trigger_dependents() { cudaTriggerProgrammaticLaunchCompletion(); }
+__device__ __forceinline__ void trigger_dependents() {}
 
 // Call on every consumer control path before its first access to producer-dependent data.
-__device__ __forceinline__ void wait_for_dependencies() { cudaGridDependencySynchronize(); }
+__device__ __forceinline__ void wait_for_dependencies() {}
 
 // ---- host launch helpers ------------------------------------------------------------------------------------------
 

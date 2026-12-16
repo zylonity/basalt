@@ -20,9 +20,7 @@ namespace basalt::kernels::cpu {
 
 void q2_0_gguf_rows_multi_avx2(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                float* const* out, int r0, int r1) {
-    static const bool vnni = cpu_avxvnni_ok();
-    if (vnni) q2_0_gguf_rows_multi_avx2_vnni(w, row_bytes, nblocks, a, nt, out, r0, r1);
-    else q2_0_gguf_rows_multi_avx2_base(w, row_bytes, nblocks, a, nt, out, r0, r1);
+    q2_0_gguf_rows_multi_avx2_base(w, row_bytes, nblocks, a, nt, out, r0, r1);
 }
 
 void act_quant_q8_1_avx2(const float* x, int n, ActQ& a) {

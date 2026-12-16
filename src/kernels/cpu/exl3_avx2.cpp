@@ -128,9 +128,7 @@ void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1) {
 }
 
 void rows_avx2(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1) {
-    static const bool vnni = cpu_avxvnni_ok();
-    if (vnni) rows_avx2_vnni(k2, w, n_in, a, nt, out, r0, r1);
-    else rows_avx2_base(k2, w, n_in, a, nt, out, r0, r1);
+    rows_avx2_base(k2, w, n_in, a, nt, out, r0, r1);
 }
 
 }  // namespace basalt::kernels::cpu::exl3_detail

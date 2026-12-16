@@ -56,8 +56,7 @@ struct CpuFeatures {
     bool avx512bw = false;
     bool avx512vl = false;
     bool avx512_vnni = false;
-    bool avx512_vbmi = false;
-    bool usable() const { return avx512f && avx512bw && avx512vl && avx512_vnni && avx512_vbmi; }
+    bool usable() const { return avx512f && avx512bw && avx512vl && avx512_vnni; }
     /// A one-line description of what is missing, or "ok".
     const char* reason() const;
 };

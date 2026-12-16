@@ -1,3 +1,4 @@
+#include "basalt/kernels/tile_copy.cuh"
 // src/prefill/moe_fp4_tma.cuh - the TMA expert batch of moe_fp4.cu (namespace tma): a producer warp beside eight
 // consumer warps, the tensor maps, the persistent task walk and the launch.
 #pragma once
@@ -88,7 +89,7 @@ __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t phase) {
     asm volatile("{\n.reg .pred done;\nwait_loop_%=:\n"
-                 "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
+                 "mbarrier.test_wait.parity.shared.b64 done, [%0], %1;\n"
                  "@done bra wait_done_%=;\nbra wait_loop_%=;\nwait_done_%=:\n}\n"
                  :
                  : "r"(smem_addr(b)), "r"(phase), "r"(0x989680u)
@@ -98,21 +99,18 @@ __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_addr(b)) : "memory");
 }
 __device__ __forceinline__ void mbar_expect_tx(uint64_t* b, uint32_t bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_addr(b)), "r"(bytes) : "memory");
+    basalt::kernels::tile_copy::expect(bytes);
 }
 // the barrier's arrival once every cp.async this thread issued has landed
 __device__ __forceinline__ void cp_arrive(uint64_t* b) {
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_addr(b)) : "memory");
 }
 __device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* map, int c0, int c1, uint64_t* bar) {
-    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
-                 :
-                 : "r"(smem_addr(dst)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(bar))
-                 : "memory");
+    basalt::kernels::tile_copy::load(dst, map, c0, c1, bar);
 }
 
 // A stage's generic-proxy reads ordered before its async-proxy refill
-__device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+__device__ __forceinline__ void fence_reads() { asm volatile("membar.cta;" ::: "memory"); }
 
 template <bool GATE>
 __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_constant__ Maps maps,
@@ -133,7 +131,7 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
             mbar_init(full + s, 33);   // the producer's 32 cp.async arrivals and the TMA bytes' arrival
             mbar_init(empty + s, S::warps);
         }
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        asm volatile("membar.cta;" ::: "memory");
     }
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -263,20 +261,21 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
                         if constexpr (GATE) asc[m] = *(const uint32_t*) (bs + S::b_bytes + (base + sfa_row) * 16 + u * 8 + 4 * s);
                         else asc[m] = *(const uint32_t*) (as + kACodeBytes + (q0 + sfa_row) * 8 + 4 * s);
                     }
+                    unsigned bf[S::branches * S::nt][2], bscale[S::branches * S::nt];
 #pragma unroll
                     for (int b = 0; b < S::branches; ++b)
 #pragma unroll
                         for (int n = 0; n < S::nt; ++n) {
                             const uint8_t* p = bs + (b * S::features + warp_n * S::warp_feat + n * 8 + group) * kStepBytes + hh * 36;
-                            const unsigned w0 = *(const uint32_t*) (p + 4 + 4 * tig);
-                            const unsigned w1 = *(const uint32_t*) (p + 20 + 4 * tig);
-                            // scale bytes: bit 7 ignored, 0x7F (NaN in hardware) as 0
+                            const int idx = b * S::nt + n;
+                            bf[idx][0] = *(const uint32_t*) (p + 4 + 4 * tig);
+                            bf[idx][1] = *(const uint32_t*) (p + 20 + 4 * tig);
                             const unsigned v = *(const uint32_t*) p & 0x7f7f7f7fu;
-                            const unsigned sb = v & ~__vcmpeq4(v, 0x7f7f7f7fu);
-#pragma unroll
-                            for (int m = 0; m < S::mt; ++m)
-                                if (col_begin + m * 16 < columns) mma_fp4(acc[m][b][n], af[m], w0, w1, asc[m], sb);
+                            bscale[idx] = v & ~__vcmpeq4(v, 0x7f7f7f7fu);
                         }
+                    auto& tile = *reinterpret_cast<float (*)[S::mt][S::branches * S::nt][4]>(acc);
+                    basalt::kernels::ampere::mma_fp4_tile(tile, af, bf, asc, bscale,
+                                                          min(S::mt, max(0, (columns - col_begin + 15) / 16)));
                 }
             }
             fence_reads();
@@ -347,17 +346,7 @@ using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, voi
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
 EncodeFn encode_fn() {
-    static const EncodeFn f = [] {
-        void* q = nullptr;
-        cudaDriverEntryPointQueryResult r{};
-        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
-            r != cudaDriverEntryPointSuccess) {
-            cudaGetLastError();
-            return (EncodeFn) nullptr;
-        }
-        return reinterpret_cast<EncodeFn>(q);
-    }();
-    return f;
+    return &basalt::kernels::tile_copy::encode;
 }
 
 // cuGetErrorName through the same entry-point query as the encoder: the engine links the CUDA runtime, not

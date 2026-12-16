@@ -276,10 +276,10 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                                 smem_addr(as + row * 64 + swz(row, s * 32 + a_col)));
                     asc[mt] = *(const uint32_t*) (as + kACodeBytes + (mt * 16 + sfa_row) * 8 + 4 * s);
                 }
+                unsigned bf[4][2];
 #pragma unroll
-                for (int mt = 0; mt < 4; ++mt)
-#pragma unroll
-                    for (int r = 0; r < 4; ++r) mma_fp4(acc[mt][r], af[mt], b0[r], b1[r], asc[mt], sb[r]);
+                for (int r = 0; r < 4; ++r) { bf[r][0] = b0[r]; bf[r][1] = b1[r]; }
+                basalt::kernels::ampere::mma_fp4_tile(acc, af, bf, asc, sb);
             }
         }
     }
@@ -480,10 +480,10 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
                                     smem_addr(as + row * 64 + swz(row, s * 32 + a_col)));
                         asc[mt] = *(const uint32_t*) (as + kACodeBytes + (mt * 16 + sfa_row) * 8 + 4 * s);
                     }
+                    unsigned bf[8][2];
 #pragma unroll
-                    for (int mt = 0; mt < 4; ++mt)
-#pragma unroll
-                        for (int r = 0; r < 8; ++r) mma_fp4(acc[mt][r], af[mt], b0[r], b1[r], asc[mt], sb[r]);
+                    for (int r = 0; r < 8; ++r) { bf[r][0] = b0[r]; bf[r][1] = b1[r]; }
+                    basalt::kernels::ampere::mma_fp4_tile(acc, af, bf, asc, sb);
                 }
             }
         }

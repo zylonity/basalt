@@ -214,9 +214,7 @@ void stq_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act* 
     }
     if (isa == Exl3Isa::avx512) exl3_detail::stq_rows_avx512(n, w, n_in, a, nt, out, r0, r1);
     else if (isa == Exl3Isa::avx2) {
-        static const bool vnni = cpu_avxvnni_ok();
-        if (vnni) exl3_detail::stq_rows_avx2_vnni(n, w, n_in, a, nt, out, r0, r1);
-        else exl3_detail::stq_rows_avx2(n, w, n_in, a, nt, out, r0, r1);
+        exl3_detail::stq_rows_avx2(n, w, n_in, a, nt, out, r0, r1);
     } else rows_scalar(n, w, n_in, a, nt, out, r0, r1);
 }
 

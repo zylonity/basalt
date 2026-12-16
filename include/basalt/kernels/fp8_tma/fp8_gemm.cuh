@@ -260,17 +260,7 @@ __device__ __forceinline__ void fp8_mma_compute_stage(const std::uint8_t* activa
         for (int k_step = 0; k_step < Schedule::kMmaK; ++k_step) {
             const int slot = k_step & 1;
             if (k_step + 1 < Schedule::kMmaK) load_fragments(k_step + 1, a_fragments[slot ^ 1], b_fragments[slot ^ 1]);
-#pragma unroll
-            for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
-#pragma unroll
-                for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                    mma_fp8_e4m3(accumulators[mma_token][mma_row][0], accumulators[mma_token][mma_row][1],
-                                 accumulators[mma_token][mma_row][2], accumulators[mma_token][mma_row][3],
-                                 a_fragments[slot][mma_token][0], a_fragments[slot][mma_token][1],
-                                 a_fragments[slot][mma_token][2], a_fragments[slot][mma_token][3],
-                                 b_fragments[slot][mma_row][0], b_fragments[slot][mma_row][1]);
-                }
-            }
+            ampere::mma_fp8_tile(accumulators, a_fragments[slot], b_fragments[slot]);
         }
     } else {
         unsigned a_fragments[Schedule::kMmaTokens][4];
@@ -278,16 +268,7 @@ __device__ __forceinline__ void fp8_mma_compute_stage(const std::uint8_t* activa
 #pragma unroll
         for (int k_step = 0; k_step < Schedule::kMmaK; ++k_step) {
             load_fragments(k_step, a_fragments, b_fragments);
-#pragma unroll
-            for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
-#pragma unroll
-                for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                    mma_fp8_e4m3(accumulators[mma_token][mma_row][0], accumulators[mma_token][mma_row][1],
-                                 accumulators[mma_token][mma_row][2], accumulators[mma_token][mma_row][3],
-                                 a_fragments[mma_token][0], a_fragments[mma_token][1], a_fragments[mma_token][2],
-                                 a_fragments[mma_token][3], b_fragments[mma_row][0], b_fragments[mma_row][1]);
-                }
-            }
+            ampere::mma_fp8_tile(accumulators, a_fragments, b_fragments);
         }
     }
 }

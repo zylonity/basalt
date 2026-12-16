@@ -8,13 +8,10 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
 
-#if defined(__CUDACC_VER_MAJOR__) && \
-    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
-#define BASALT_CVT_BF16X2_NARROW 1
-#else
+#include "basalt/kernels/ampere_mma.cuh"
 #define BASALT_CVT_BF16X2_NARROW 0
-#endif
 
 namespace basalt::kernels {
 
@@ -36,66 +33,31 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
 __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
-    unsigned f;
-    const unsigned short v = (unsigned short) x;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
-    return f16x2_bf16x2(f);
+    return f16x2_bf16x2(ampere::fp8_pair(x));
 }
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
-    unsigned f[4];
-    asm("{\n"
-        ".reg .b8 b0, b1, b2, b3;\n"
-        "mov.b32 {b0, b1, b2, b3}, %4;\n"
-        "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-        "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-        "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-        "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
-        "}\n"
-        : "=r"(f[0]), "=r"(f[1]), "=r"(f[2]), "=r"(f[3])
-        : "r"(w));
 #pragma unroll
-    for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
+    for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(ampere::fp4_pair(w >> (8 * i)));
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 (exact)
 __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
-#if BASALT_CVT_BF16X2_NARROW
-    unsigned h;
-    const unsigned short v = (unsigned short) x;
-    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(v));
-    return h;
-#else
     return e4m3x2_bf16x2_via_f16(x);
-#endif
 }
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 times the bf16x2 scale sc (exact:
 /// a code times a UE4M3 scale has at most five significant bits)
 __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, unsigned (&h)[4]) {
-#if BASALT_CVT_BF16X2_NARROW
-    asm("{\n"
-        ".reg .b8 b0, b1, b2, b3;\n"
-        ".reg .b32 t0, t1, t2, t3;\n"
-        "mov.b32 {b0, b1, b2, b3}, %4;\n"
-        "cvt.rn.bf16x2.e2m1x2 t0, b0;\n"
-        "cvt.rn.bf16x2.e2m1x2 t1, b1;\n"
-        "cvt.rn.bf16x2.e2m1x2 t2, b2;\n"
-        "cvt.rn.bf16x2.e2m1x2 t3, b3;\n"
-        "mul.rn.bf16x2 %0, t0, %5;\n"
-        "mul.rn.bf16x2 %1, t1, %5;\n"
-        "mul.rn.bf16x2 %2, t2, %5;\n"
-        "mul.rn.bf16x2 %3, t3, %5;\n"
-        "}\n"
-        : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
-        : "r"(w), "r"(sc));
-#else
-    unsigned t[4];
-    e2m1x8_bf16x2_via_f16(w, t);
+    const float scale = __uint_as_float((sc & 65535u) << 16);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(h[i]) : "r"(t[i]), "r"(sc));
-#endif
+    for (int i = 0; i < 4; ++i) {
+        const unsigned codes = w >> (8 * i);
+        const __nv_bfloat162 v = __floats2bfloat162_rn(ampere::fp4_value(codes & 15) * scale,
+                                                     ampere::fp4_value((codes >> 4) & 15) * scale);
+        h[i] = *reinterpret_cast<const unsigned*>(&v);
+    }
 }
 
 }  // namespace basalt::kernels
